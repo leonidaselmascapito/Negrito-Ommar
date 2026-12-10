@@ -76,14 +76,12 @@ archive_enabled: set[int] = set()          # guild_ids con archivo activo
 archive_batch_size: dict[int, int] = defaultdict(lambda: 5)  # 1-200
 archive_cmd_cooldown: dict[int, float] = defaultdict(float)  # por guild
 archive_task: dict[int, asyncio.Task] = {}  # scrape en curso
-archive_stats: dict[int, dict] = defaultdict(
-    lambda: {"count": 0, "chars": 0, "text_bytes": 0, "media_bytes": 0}
-)
+archive_stats: dict[int, dict] = defaultdict(lambda: {"count": 0, "chars": 0, "media_bytes": 0})
 archive_lock = asyncio.Lock()
-archive_export_lock = asyncio.Lock()
-ARCHIVE_ZIP_COOLDOWN = 30 * 24 * 60 * 60  # 30 días
-ARCHIVE_MESSAGE_LIMIT = 1850
-ARCHIVE_EXPORT_ROLE_IDS = set(AWARN_ROLES[-2:])  # dos niveles superiores de staff
+ARCHIVE_ZIP_COOLDOWN = 30 * 24 * 60 * 60  # 30 días por servidor
+ARCHIVE_EXPORT_ROLE_IDS = set(AWARN_ROLES[-2:])  # dos roles más altos ya definidos
+ARCHIVE_MESSAGE_LIMIT = 1800
+archive_zip_lock = asyncio.Lock()
 
 # ============================================================
 # DISCORD
@@ -308,214 +306,151 @@ def is_server_owner(member: discord.Member) -> bool:
     return member.guild is not None and member.id == member.guild.owner_id
 
 
-def archive_header(message: discord.Message) -> list[str]:
-    author = message.author
-    name = getattr(author, "display_name", None) or author.name
-    account = getattr(author, "name", str(author.id))
-    channel_name = getattr(message.channel, "name", str(message.channel.id))
-    fecha = message.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
-    return [
-        f"**{name}** (`{author.id}`) | Cuenta: `{account}`",
-        f"Canal: #{channel_name} (`{message.channel.id}`)",
-        f"Fecha: {fecha}",
-        f"ID del mensaje: `{message.id}`",
-    ]
+def can_export_archive(member: discord.Member) -> bool:
+    if member.guild is None:
+        return False
+    return is_server_owner(member) or any(role.id in ARCHIVE_EXPORT_ROLE_IDS for role in getattr(member, "roles", []))
 
 
 def format_archive_entry(message: discord.Message) -> str:
-    lines = archive_header(message)
-    content = (message.content or "").strip()
-    lines.append(f"Contenido: {content}" if content else "Contenido: *(sin texto)*")
-
+    """Formato TXT del archivo; conserva contenido y metadatos completos."""
+    author = message.author
+    display_name = getattr(author, "display_name", None) or author.name
+    account_name = getattr(author, "name", str(author.id))
+    channel_name = getattr(message.channel, "name", str(message.channel.id))
+    fecha = message.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+    content = message.content if message.content is not None else ""
+    lines = [
+        f"**{display_name}** (`{author.id}`)",
+        f"Cuenta: {account_name}",
+        f"Canal: #{channel_name} (`{message.channel.id}`)",
+        f"Fecha: {fecha}",
+        f"Contenido: {content if content else '*(sin texto)*'}",
+    ]
     if message.reference and message.reference.message_id:
         lines.append(f"Respuesta a: `{message.reference.message_id}`")
-
     if message.attachments:
-        lines.append("Adjuntos (archivos originales):")
+        lines.append("Adjuntos:")
         for attachment in message.attachments:
-            lines.append(f"  {attachment.filename} ({attachment.size} bytes)")
-
+            lines.append(f"  {attachment.filename} ({attachment.size} bytes): {attachment.url}")
     if message.stickers:
         lines.append(f"Stickers: {', '.join(sticker.name for sticker in message.stickers)}")
-
     lines.append(f"||{message.id}||")
     return "\n".join(lines)
 
 
 def split_archive_entry(message: discord.Message, limit: int = ARCHIVE_MESSAGE_LIMIT) -> list[str]:
-    """Divide el texto sin perder contenido y repite los metadatos en cada parte."""
-    header = archive_header(message)
-    content = message.content if message.content else "*(sin texto)*"
-    extras = []
+    """Divide mensajes largos sin perder texto; repite fecha, canal, autor e ID."""
+    author = message.author
+    display_name = getattr(author, "display_name", None) or author.name
+    account_name = getattr(author, "name", str(author.id))
+    channel_name = getattr(message.channel, "name", str(message.channel.id))
+    fecha = message.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+    content = message.content if message.content is not None else ""
+    tail = []
     if message.reference and message.reference.message_id:
-        extras.append(f"Respuesta a: `{message.reference.message_id}`")
+        tail.append(f"Respuesta a: `{message.reference.message_id}`")
     if message.attachments:
-        extras.append("Adjuntos (archivos originales):")
-        extras.extend(
-            f"  {a.filename} ({a.size} bytes)" for a in message.attachments
-        )
+        tail.append("Adjuntos:")
+        tail.extend(f"  {a.filename} ({a.size} bytes): {a.url}" for a in message.attachments)
     if message.stickers:
-        extras.append(f"Stickers: {', '.join(st.name for st in message.stickers)}")
+        tail.append(f"Stickers: {', '.join(sticker.name for sticker in message.stickers)}")
 
-    # El cuerpo se divide por longitud, manteniendo todos los caracteres.
-    base = "\n".join(header)
-    suffix = f"||{message.id}||"
-    reserve = len(base) + len("\nContenido (parte 9999/9999): ") + len("\n") + len(suffix)
-    body_limit = max(200, limit - reserve)
-    pieces = [content[i:i + body_limit] for i in range(0, len(content), body_limit)] or ["*(sin texto)*"]
+    base = [
+        f"**{display_name}** (`{author.id}`)",
+        f"Cuenta: {account_name}",
+        f"Canal: #{channel_name} (`{message.channel.id}`)",
+        f"Fecha: {fecha}",
+    ]
+    footer = [*tail, f"||{message.id}||"]
+    if not content:
+        return ["\n".join([*base, "Contenido: *(sin texto)*", *footer])]
 
-    # Los metadatos adicionales van en la última parte; si no caben, generan
-    # mensajes complementarios que conservan el ID y los metadatos originales.
-    result = []
+    # Reservar espacio para el encabezado y el pie; cortar por caracteres
+    # sin eliminar ni normalizar el contenido original.
+    overhead = len("\n".join([*base, "Contenido (parte 999/999): ", *footer]))
+    chunk_size = max(200, limit - overhead - 20)
+    pieces = [content[i:i + chunk_size] for i in range(0, len(content), chunk_size)]
     total = len(pieces)
+    result = []
     for index, piece in enumerate(pieces, 1):
-        text = (
-            f"{base}\n"
-            f"Contenido (parte {index}/{total}): {piece}\n"
-            f"{suffix}"
-        )
-        result.append(text)
-
-    if extras:
-        extra_body = "\n".join(extras)
-        extra_limit = max(200, limit - len(base) - len(suffix) - 60)
-        extra_pieces = [
-            extra_body[i:i + extra_limit]
-            for i in range(0, len(extra_body), extra_limit)
-        ]
-        for index, piece in enumerate(extra_pieces, 1):
-            result.append(
-                f"{base}\nInformación adicional (parte {index}/{len(extra_pieces)}): "
-                f"{piece}\n{suffix}"
-            )
+        lines = [*base, f"Contenido (parte {index}/{total}): {piece}"]
+        if index == total:
+            lines.extend(footer)
+        else:
+            lines.append(f"Continuación del mensaje `{message.id}`…")
+        result.append("\n".join(lines))
     return result
 
 
-def can_export_archive(member: discord.Member) -> bool:
-    if is_server_owner(member):
-        return True
-    return any(role.id in ARCHIVE_EXPORT_ROLE_IDS for role in getattr(member, "roles", []))
-
-
-async def get_archive_export_cooldown(guild_id: int) -> Optional[float]:
+async def is_message_archived(message_id: int) -> bool:
     async with db_connect() as db:
-        row = await db_fetchone(
-            db,
-            "SELECT exported_at FROM archive_zip_exports WHERE guild_id=?",
-            (guild_id,)
-        )
-    return float(row["exported_at"]) if row else None
+        row = await db_fetchone(db, "SELECT 1 FROM archived_ids WHERE message_id=?", (message_id,))
+        return row is not None
 
 
-async def build_archive_zip(guild: discord.Guild) -> tuple[io.BytesIO, int, int]:
-    """Exporta todos los mensajes accesibles de los canales de texto, en memoria."""
-    output = io.BytesIO()
-    message_count = 0
-    char_count = 0
-    text_lines = [
-        f"ARCHIVO COMPLETO DEL SERVIDOR: {guild.name}",
-        f"Guild ID: {guild.id}",
-        f"Exportado: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}",
-        "=" * 80,
-        "",
-    ]
-
-    for channel in guild.text_channels:
-        text_lines.extend([
-            "=" * 80,
-            f"CANAL: #{channel.name} | ID: {channel.id}",
-            "=" * 80,
-            "",
-        ])
+async def mark_message_archived(message_id: int, guild_id: int):
+    async with db_connect() as db:
         try:
-            async for message in channel.history(limit=None, oldest_first=True):
-                author = message.author
-                display_name = getattr(author, "display_name", None) or author.name
-                account = getattr(author, "name", str(author.id))
-                created = message.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
-                text_lines.extend([
-                    f"[{created}]",
-                    f"Canal: #{channel.name} ({channel.id})",
-                    f"Cuenta: {account} | Nombre: {display_name} | User ID: {author.id}",
-                    f"Mensaje ID: {message.id}",
-                    f"Contenido: {message.content or '(sin texto)'}",
-                ])
-                if message.reference and message.reference.message_id:
-                    text_lines.append(f"Respuesta a: {message.reference.message_id}")
-                if message.attachments:
-                    text_lines.append("Adjuntos:")
-                    text_lines.extend(
-                        f"  {a.filename} | {a.size} bytes | {a.url}"
-                        for a in message.attachments
-                    )
-                if message.stickers:
-                    text_lines.append("Stickers: " + ", ".join(st.name for st in message.stickers))
-                text_lines.append("-" * 60)
-                text_lines.append("")
-                message_count += 1
-                char_count += len(message.content or "")
-        except discord.Forbidden:
-            text_lines.extend(["[AVISO: sin permiso para leer este canal]", ""])
-        except Exception as exc:
-            text_lines.extend([f"[AVISO: error leyendo canal: {type(exc).__name__}: {exc}]", ""])
-
-    payload = "\n".join(text_lines)
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        archive.writestr(f"server_{guild.id}_messages.txt", payload.encode("utf-8"))
-    output.seek(0)
-    return output, message_count, char_count
+            await db_execute(
+                db,
+                "INSERT OR IGNORE INTO archived_ids (message_id, guild_id, archived_at) VALUES (?,?,?)",
+                (message_id, guild_id, now_ts())
+            )
+        except Exception as e:
+            print(f"[archive mark] {e}")
 
 
-async def send_archive_attachments(message: discord.Message) -> tuple[list[discord.File], int]:
-    """Descarga adjuntos a memoria para reenviarlos; no los persiste en Turso ni en disco."""
-    files = []
-    total_bytes = 0
-    for attachment in message.attachments:
-        try:
-            file_obj = await attachment.to_file(use_cached=True)
-            files.append(file_obj)
-            total_bytes += int(attachment.size or 0)
-        except Exception as exc:
-            print(f"[archive attachment] msg={message.id} file={attachment.filename}: {exc}")
-    return files, total_bytes
-
-
-async def archive_send(guild: discord.Guild, message: discord.Message) -> bool:
+async def archive_send(guild: discord.Guild, message: discord.Message, chunks: list[str]):
+    """Envía el texto completo y los adjuntos como archivos; no usa enlaces como sustituto."""
     channel = guild.get_channel(ARCHIVE_CHANNEL_ID)
     if channel is None:
         try:
             channel = await bot.fetch_channel(ARCHIVE_CHANNEL_ID)
-        except Exception as exc:
-            print(f"[archive channel] {exc}")
+        except Exception as e:
+            print(f"[archive channel] {e}")
             return False
 
-    chunks = split_archive_entry(message)
-    files, media_bytes = await send_archive_attachments(message)
+    files: list[discord.File] = []
+    media_bytes = 0
+    failed_attachments = []
     try:
-        # Discord admite un máximo de 10 archivos por mensaje. Los restantes se
-        # envían en grupos adicionales, siempre con el ID original.
+        for attachment in message.attachments:
+            try:
+                file_obj = await attachment.to_file(use_cached=True)
+                files.append(file_obj)
+                media_bytes += int(attachment.size or 0)
+            except Exception as e:
+                failed_attachments.append(f"{attachment.filename}: {e}")
+                print(f"[archive attachment] {attachment.filename}: {e}")
+
+        if failed_attachments:
+            chunks = list(chunks)
+            chunks[-1] += "\nAdjuntos que no se pudieron copiar: " + "; ".join(failed_attachments)
+
+        # Discord admite un máximo de 10 archivos por mensaje.
         file_groups = [files[i:i + 10] for i in range(0, len(files), 10)]
-        first_group = file_groups[0] if file_groups else []
         for index, chunk in enumerate(chunks):
-            if index == 0 and first_group:
-                await channel.send(chunk, files=first_group)
-            else:
-                await channel.send(chunk)
-        for group_index, group in enumerate(file_groups[1:], 2):
+            kwargs = {}
+            if index == 0 and file_groups:
+                kwargs["files"] = file_groups.pop(0)
+            await channel.send(chunk, **kwargs)
+        for group_index, group in enumerate(file_groups, 1):
             await channel.send(
-                f"Adjuntos adicionales del mensaje original `{message.id}` "
-                f"(grupo {group_index}).",
+                f"Adjuntos adicionales del mensaje `{message.id}` (grupo {group_index}):",
                 files=group
             )
 
+        # No marcar como archivado si falló la copia de algún adjunto: así se puede reintentar.
+        if failed_attachments:
+            return False
         await mark_message_archived(message.id, guild.id)
         archive_stats[guild.id]["count"] += 1
-        archive_stats[guild.id]["chars"] += len(message.content or "")
-        archive_stats[guild.id]["text_bytes"] += len((message.content or "").encode("utf-8"))
+        archive_stats[guild.id]["chars"] += sum(len(chunk) for chunk in chunks)
         archive_stats[guild.id]["media_bytes"] += media_bytes
         return True
-    except Exception as exc:
-        print(f"[archive send] message={message.id}: {exc}")
+    except Exception as e:
+        print(f"[archive send] {e}")
         return False
     finally:
         for file_obj in files:
@@ -530,8 +465,84 @@ async def archive_one_message(message: discord.Message) -> bool:
         return False
     if await is_message_archived(message.id):
         return False
-    return await archive_send(message.guild, message)
+    chunks = split_archive_entry(message)
+    return await archive_send(message.guild, message, chunks)
 
+
+async def get_archive_zip_export(guild_id: int):
+    async with db_connect() as db:
+        return await db_fetchone(
+            db,
+            "SELECT requested_by, exported_at FROM archive_zip_exports WHERE guild_id=?",
+            (guild_id,)
+        )
+
+
+async def record_archive_zip_export(guild_id: int, user_id: int):
+    async with db_connect() as db:
+        await db_execute(
+            db,
+            "INSERT INTO archive_zip_exports (guild_id, requested_by, exported_at) VALUES (?,?,?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET requested_by=excluded.requested_by, exported_at=excluded.exported_at",
+            (guild_id, user_id, now_ts())
+        )
+
+
+async def build_archive_zip(guild: discord.Guild) -> io.BytesIO:
+    """Crea un ZIP en memoria con el historial TXT de canales y threads accesibles."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        transcript = io.StringIO()
+        transcript.write(f"ARCHIVO DEL SERVIDOR: {guild.name} ({guild.id})\n")
+        transcript.write(f"Exportado: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}\n")
+        transcript.write("=" * 72 + "\n\n")
+
+        # Canales de texto, foros y canales con historial de mensajes.
+        channels_by_id = {}
+        for channel in list(guild.text_channels) + list(getattr(guild, "forum_channels", [])) + list(getattr(guild, "voice_channels", [])):
+            if hasattr(channel, "history"):
+                channels_by_id[channel.id] = channel
+
+        # Threads activos.
+        for thread in getattr(guild, "threads", []):
+            channels_by_id[thread.id] = thread
+
+        # Threads archivados públicos y privados que el bot tenga permiso de consultar.
+        parent_channels = list(channels_by_id.values())
+        for parent in parent_channels:
+            if not hasattr(parent, "archived_threads"):
+                continue
+            for is_private in (False, True):
+                try:
+                    async for thread in parent.archived_threads(limit=None, private=is_private):
+                        channels_by_id[thread.id] = thread
+                except (discord.Forbidden, discord.HTTPException, AttributeError, TypeError):
+                    # El resto del historial sigue exportándose; los permisos se anotan abajo.
+                    continue
+
+        for channel in channels_by_id.values():
+            channel_name = getattr(channel, "name", str(channel.id))
+            parent_id = getattr(channel, "parent_id", None)
+            kind = "THREAD" if isinstance(channel, discord.Thread) else "CANAL"
+            transcript.write("\n" + "#" * 72 + "\n")
+            transcript.write(f"{kind}: #{channel_name} ({channel.id})\n")
+            if parent_id:
+                transcript.write(f"Canal padre: {parent_id}\n")
+            transcript.write("#" * 72 + "\n\n")
+            try:
+                async for msg in channel.history(limit=None, oldest_first=True):
+                    # La exportación incluye también los mensajes enviados por bots.
+                    for part in split_archive_entry(msg, limit=12000):
+                        transcript.write(part + "\n\n")
+            except discord.Forbidden:
+                transcript.write("[AVISO: el bot no tiene permiso para leer este canal/thread.]\n")
+            except Exception as e:
+                transcript.write(f"[AVISO: error leyendo este canal/thread: {type(e).__name__}: {e}]\n")
+
+        archive.writestr(f"server_{guild.id}_messages.txt", transcript.getvalue())
+        transcript.close()
+    buffer.seek(0)
+    return buffer
 
 async def archive_scrape_guild(guild: discord.Guild):
     """Recorre todos los canales de texto y archiva mensajes humanos antiguos."""
@@ -1123,18 +1134,9 @@ class ArchiveView(discord.ui.View):
         self.used = False
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not isinstance(interaction.user, discord.Member) or not can_export_archive(interaction.user):
+        if not can_export_archive(interaction.user):
             await interaction.response.send_message(
-                "Solo el owner o los dos niveles superiores de staff pueden acceder al archivo.",
-                ephemeral=True
-            )
-            return False
-        return True
-
-    async def _require_owner(self, interaction: discord.Interaction) -> bool:
-        if not is_server_owner(interaction.user):
-            await interaction.response.send_message(
-                "Esta configuración está reservada al owner del servidor.",
+                "Solo el owner o los dos roles más altos pueden usar esta opción.",
                 ephemeral=True
             )
             return False
@@ -1142,8 +1144,8 @@ class ArchiveView(discord.ui.View):
 
     @discord.ui.button(label="Activar", style=discord.ButtonStyle.success)
     async def activate(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._require_owner(interaction):
-            return
+        if not is_server_owner(interaction.user):
+            return await interaction.response.send_message("Solo el owner puede activar el archivo.", ephemeral=True)
         now = time.time()
         last = archive_cmd_cooldown.get(self.guild_id, 0.0)
         if now - last < ARCHIVE_CMD_COOLDOWN:
@@ -1179,8 +1181,8 @@ class ArchiveView(discord.ui.View):
 
     @discord.ui.button(label="Desactivar", style=discord.ButtonStyle.danger)
     async def deactivate(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._require_owner(interaction):
-            return
+        if not is_server_owner(interaction.user):
+            return await interaction.response.send_message("Solo el owner puede desactivar el archivo.", ephemeral=True)
         now = time.time()
         last = archive_cmd_cooldown.get(self.guild_id, 0.0)
         if now - last < ARCHIVE_CMD_COOLDOWN:
@@ -1202,7 +1204,7 @@ class ArchiveView(discord.ui.View):
 
     @discord.ui.button(label="Ver estado", style=discord.ButtonStyle.secondary)
     async def status(self, interaction: discord.Interaction, button: discord.ui.Button):
-        st = archive_stats.get(self.guild_id, {"count": 0, "chars": 0, "text_bytes": 0, "media_bytes": 0})
+        st = archive_stats.get(self.guild_id, {"count": 0, "chars": 0, "media_bytes": 0})
         enabled = self.guild_id in archive_enabled
         batch = archive_batch_size.get(self.guild_id, 5)
         running = self.guild_id in archive_task and not archive_task[self.guild_id].done()
@@ -1218,16 +1220,14 @@ class ArchiveView(discord.ui.View):
             f"• Mensajes archivados (DB): **{db_count}**\n"
             f"• En esta sesión: **{st['count']}** msgs / **{st['chars']}** caracteres\n"
             f"• Multimedia reenviada: **{st.get('media_bytes', 0) / (1024 * 1024):.2f} MB**\n"
-            f"• Texto: **{st.get('text_bytes', 0) / (1024 * 1024):.4f} MB**\n"
-            f"• Total estimado: **{(st.get('text_bytes', 0) + st.get('media_bytes', 0)) / (1024 * 1024):.2f} MB**\n"
             f"• Canal: <#{ARCHIVE_CHANNEL_ID}>",
             ephemeral=True
         )
 
     @discord.ui.button(label="Editar lote", style=discord.ButtonStyle.primary)
     async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._require_owner(interaction):
-            return
+        if not is_server_owner(interaction.user):
+            return await interaction.response.send_message("Solo el owner puede editar el lote.", ephemeral=True)
         current = archive_batch_size.get(self.guild_id, 5)
         view = ArchiveConfigView(self.guild_id)
         await interaction.response.send_message(
@@ -1237,65 +1237,53 @@ class ArchiveView(discord.ui.View):
             ephemeral=True
         )
 
-
-    @discord.ui.button(label="Exportar ZIP (30 días)", style=discord.ButtonStyle.primary, emoji="📦")
+    @discord.ui.button(label="Exportar ZIP (30 días)", style=discord.ButtonStyle.primary, row=1)
     async def export_zip(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.user, discord.Member) or not can_export_archive(interaction.user):
-            return await interaction.response.send_message("No tienes el rol requerido para exportar.", ephemeral=True)
-
-        async with archive_export_lock:
-            last_export = await get_archive_export_cooldown(self.guild_id)
-            now = time.time()
-            if last_export and now - last_export < ARCHIVE_ZIP_COOLDOWN:
-                remaining = int(ARCHIVE_ZIP_COOLDOWN - (now - last_export))
-                days = remaining // 86400
-                hours = (remaining % 86400) // 3600
-                return await interaction.response.send_message(
-                    f"El servidor ya generó un ZIP recientemente. Próxima disponibilidad en **{days} días y {hours} horas**.",
-                    ephemeral=True
-                )
-
-            await interaction.response.defer(ephemeral=True, thinking=True)
+        if not can_export_archive(interaction.user):
+            return await interaction.response.send_message(
+                "Solo el owner o los dos roles más altos pueden exportar el archivo.",
+                ephemeral=True
+            )
+        # Confirmar la interacción antes de consultar Turso o recorrer el historial.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with archive_zip_lock:
             try:
-                archive_buffer, message_count, char_count = await build_archive_zip(interaction.guild)
-                filename = f"archive_{interaction.guild.id}_{int(now)}.zip"
-                discord_file = discord.File(archive_buffer, filename=filename)
+                previous = await get_archive_zip_export(self.guild_id)
+                if previous:
+                    remaining = ARCHIVE_ZIP_COOLDOWN - (time.time() - float(previous["exported_at"]))
+                    if remaining > 0:
+                        days = max(1, int((remaining + 86399) // 86400))
+                        return await interaction.followup.send(
+                            f"Este servidor ya exportó un ZIP. Podrá generar otro dentro de **{days} día(s)**.",
+                            ephemeral=True
+                        )
+
+                guild = interaction.guild
+                if guild is None:
+                    return await interaction.followup.send("Esta opción solo funciona dentro de un servidor.", ephemeral=True)
+                zip_buffer = await build_archive_zip(guild)
+                zip_file = discord.File(zip_buffer, filename=f"archivo_{guild.id}.zip")
                 try:
                     await interaction.user.send(
-                        f"📦 Exportación del servidor **{interaction.guild.name}**.\n"
-                        f"Mensajes incluidos: **{message_count}** | Caracteres de contenido: **{char_count}**.",
-                        file=discord_file
+                        f"Aquí está la exportación TXT del servidor **{guild.name}** ({guild.id}).",
+                        file=zip_file
                     )
                 finally:
-                    discord_file.close()
-
-                async with db_connect() as db:
-                    await db_execute(
-                        db,
-                        """INSERT INTO archive_zip_exports (guild_id, requested_by, exported_at)
-                           VALUES (?,?,?)
-                           ON CONFLICT(guild_id) DO UPDATE SET
-                           requested_by=excluded.requested_by,
-                           exported_at=excluded.exported_at""",
-                        (self.guild_id, interaction.user.id, now)
-                    )
-                await interaction.followup.send(
-                    "ZIP enviado por mensaje directo. El límite de 30 días quedó registrado.",
-                    ephemeral=True
-                )
+                    zip_file.close()
+                await record_archive_zip_export(self.guild_id, interaction.user.id)
+                await interaction.followup.send("ZIP enviado por mensaje privado. El límite de 30 días quedó registrado.", ephemeral=True)
             except discord.Forbidden:
                 await interaction.followup.send(
-                    "No pude enviarte el ZIP por MD. Habilita los mensajes directos del servidor e inténtalo de nuevo; no se consumió el cooldown.",
+                    "No pude enviarte el ZIP por privado. Habilitá los mensajes directos del servidor e intentá otra vez; no se consumió el límite.",
                     ephemeral=True
                 )
-            except Exception as exc:
-                await interaction.followup.send(
-                    f"No se pudo completar la exportación: `{type(exc).__name__}: {exc}`. No se consumió el cooldown.",
-                    ephemeral=True
-                )
-            finally:
+            except Exception as e:
+                print(f"[archive zip] {e}")
                 try:
-                    archive_buffer.close()
+                    await interaction.followup.send(
+                        f"No se pudo completar la exportación: {type(e).__name__}. No se registró el límite si el envío no terminó.",
+                        ephemeral=True
+                    )
                 except Exception:
                     pass
 
@@ -1317,8 +1305,6 @@ class MarkovView(discord.ui.View):
 
     @discord.ui.button(label="Activar", style=discord.ButtonStyle.success)
     async def activate(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._require_owner(interaction):
-            return
         now = time.time()
         last = markov_cmd_cooldown.get(self.channel_id, 0.0)
         if now - last < MARKOV_CMD_COOLDOWN:
@@ -1346,8 +1332,6 @@ class MarkovView(discord.ui.View):
 
     @discord.ui.button(label="Desactivar", style=discord.ButtonStyle.danger)
     async def deactivate(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await self._require_owner(interaction):
-            return
         now = time.time()
         last = markov_cmd_cooldown.get(self.channel_id, 0.0)
         if now - last < MARKOV_CMD_COOLDOWN:
@@ -1808,22 +1792,21 @@ async def on_message(message: discord.Message):
 async def archive_command(ctx: commands.Context):
     if not ctx.guild:
         return await ctx.send("Solo en servidor.")
-    if not isinstance(ctx.author, discord.Member) or not can_export_archive(ctx.author):
-        return await ctx.send("Solo el owner o los dos niveles superiores de staff pueden usar `.n archive`.")
+    if not is_server_owner(ctx.author):
+        return await ctx.send("Solo el **owner** del server puede usar `.n archive`.")
 
     view = ArchiveView(ctx.guild.id)
     enabled = ctx.guild.id in archive_enabled
     batch = archive_batch_size.get(ctx.guild.id, 5)
-    st = archive_stats.get(ctx.guild.id, {"count": 0, "chars": 0, "text_bytes": 0, "media_bytes": 0})
+    st = archive_stats.get(ctx.guild.id, {"count": 0, "chars": 0, "media_bytes": 0})
     last = archive_cmd_cooldown.get(ctx.guild.id, 0.0)
     remaining_min = max(0, int((ARCHIVE_CMD_COOLDOWN - (time.time() - last)) / 60))
-    cd = f"\nEspera activar/desactivar: **{remaining_min} min**" if remaining_min > 0 else ""
+    cd = f"\nCooldownespera activar/desactivar: **{remaining_min} min**" if remaining_min > 0 else ""
     await ctx.send(
         f"**Modo Archivo**\n"
         f"Estado: **{'activado' if enabled else 'desactivado'}** | Lote: **{batch}**\n"
         f"Canal destino: <#{ARCHIVE_CHANNEL_ID}>\n"
-        f"Sesión: {st['count']} msgs / {st['chars']} chars / "
-        f"{(st.get('text_bytes', 0) + st.get('media_bytes', 0)) / (1024 * 1024):.2f} MB estimados"
+        f"Sesión: {st['count']} msgs / {st['chars']} chars / {st.get('media_bytes', 0) / (1024 * 1024):.2f} MB multimedia"
         f"{cd}\n"
         f"Elige una opción:",
         view=view
@@ -2115,7 +2098,7 @@ async def on_command_error(ctx, error):
 # ============================================================
 keep_alive()
 TOKEN = os.getenv("DISCORD_TOKEN")
-if not TOKEN:
+if  TOKEN:
     raise RuntimeError("Falta DISCORD_TOKEN")
 if not TURSO_URL or not TURSO_TOKEN:
     raise RuntimeError("Faltan TURSO_DATABASE_URL o TURSO_AUTH_TOKEN")
