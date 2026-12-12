@@ -84,6 +84,9 @@ ARCHIVE_ZIP_COOLDOWN = 30 * 24 * 60 * 60       # el .zip solo se puede pedir 1 v
 ARCHIVE_ZIP_ROLES = MOD_ROLES                  # roles altos que pueden pedir el .zip (además del owner)
 ARCHIVE_ZIP_MAX_BYTES = 9 * 1024 * 1024        # tope por .zip enviado por MD (si pasa, se parte en varios)
 archive_zip_running: set[int] = set()          # guilds con una exportación en curso
+ARCHIVE_ZIP_REQUIRE_APPROVAL = True            # True: los roles altos piden permiso al owner · False: solo el owner puede exportar
+ARCHIVE_ZIP_REQUEST_TTL = 24 * 60 * 60         # un pedido sin aprobar vence a las 24 h
+archive_zip_pending: dict[int, dict[int, dict]] = defaultdict(dict)  # guild_id -> {user_id: {"ts", "channel"}}
 
 # ============================================================
 # DISCORD
@@ -505,9 +508,35 @@ async def archive_one_message(message: discord.Message) -> bool:
 
 # ---------- exportación .zip ----------
 def can_use_archive_zip(member) -> bool:
+    """El owner exporta directo. Los roles altos solo pueden *pedir* el .zip (si está activada la aprobación)."""
     if is_server_owner(member):
         return True
+    if not ARCHIVE_ZIP_REQUIRE_APPROVAL:
+        return False
     return any(role.id in ARCHIVE_ZIP_ROLES for role in getattr(member, "roles", []))
+
+
+async def archive_zip_request_log(guild: discord.Guild, user: discord.abc.User) -> bool:
+    """Avisa al owner del pedido en los mismos canales donde van los logs de hashes."""
+    embed = discord.Embed(
+        title="📦 Pedido de exportación .zip",
+        description=(
+            f"{user.mention} (`{user.id}`) pidió el .zip con todos los mensajes del server.\n"
+            f"El owner puede aprobarlo con `{PREFIX}zippermiso {user.id}`.\n"
+            f"El pedido vence en 24 h."
+        ),
+        color=discord.Color.orange(),
+    )
+    delivered = False
+    for cid in LOG_CHANNELS:
+        channel = guild.get_channel(cid)
+        if channel:
+            try:
+                await channel.send(content=f"<@{guild.owner_id}>", embed=embed)
+                delivered = True
+            except Exception as e:
+                print(f"[archive zip request] {e}")
+    return delivered
 
 
 async def get_archive_zip_last(guild_id: int) -> float:
@@ -1310,15 +1339,32 @@ class ArchiveView(discord.ui.View):
                 f"El .zip solo se puede pedir **1 vez al mes**. Vuelve a estar disponible <t:{ts}:R> (<t:{ts}:f>).",
                 ephemeral=True
             )
-        # verifico que se puedan enviar MDs antes de empezar el trabajo largo
+        user = interaction.user
+        # verifico que se puedan enviar MDs antes de empezar
+        if is_server_owner(user):
+            dm_text = "📦 Empecé a armar el .zip con todos los mensajes del server. Puede tardar bastante; te lo mando por acá cuando termine."
+        else:
+            dm_text = "📨 Pediste el .zip. Esperando que el owner lo apruebe; cuando lo haga empieza solo y te llega por acá."
+            pending = archive_zip_pending[guild.id]
+            req = pending.get(user.id)
+            if req and time.time() - req["ts"] < ARCHIVE_ZIP_REQUEST_TTL:
+                return await interaction.followup.send("Ya tienes un pedido pendiente. Espera que el owner lo apruebe.", ephemeral=True)
         try:
-            await interaction.user.send("📦 Empecé a armar el .zip con todos los mensajes del server. Puede tardar bastante; te lo mando por acá cuando termine.")
+            await user.send(dm_text)
         except discord.Forbidden:
             return await interaction.followup.send("No puedo escribirte por MD. Abre tus MDs y vuelve a intentarlo.", ephemeral=True)
-        archive_zip_running.add(guild.id)
-        bot.loop.create_task(archive_zip_task(guild, interaction.user, interaction.channel))
-        await interaction.followup.send("✅ Exportación iniciada. Te llega por MD cuando termine.", ephemeral=True)
 
+        if is_server_owner(user):
+            archive_zip_running.add(guild.id)
+            bot.loop.create_task(archive_zip_task(guild, user, interaction.channel))
+            return await interaction.followup.send("✅ Exportación iniciada. Te llega por MD cuando termine.", ephemeral=True)
+
+        # rol alto: pide permiso al owner en los canales de logs
+        archive_zip_pending[guild.id][user.id] = {"ts": time.time(), "channel": interaction.channel}
+        if not await archive_zip_request_log(guild, user):
+            archive_zip_pending[guild.id].pop(user.id, None)
+            return await interaction.followup.send("No pude avisar al owner (no encontré los canales de logs).", ephemeral=True)
+        await interaction.followup.send("✅ Le pedí permiso al owner. Cuando lo apruebe, la exportación empieza sola y te llega por MD.", ephemeral=True)
 
 class MarkovView(discord.ui.View):
     def __init__(self, channel_id: int):
@@ -1848,6 +1894,46 @@ async def archive_command(ctx: commands.Context):
         f"Elige una opción:",
         view=view
     )
+
+
+@bot.command(name="zippermiso")
+async def zippermiso_command(ctx: commands.Context, member: Optional[discord.Member] = None):
+    if not ctx.guild:
+        return await ctx.send("Solo en servidor.")
+    if not is_server_owner(ctx.author):
+        return await ctx.send("Solo el **owner** del server puede dar permiso para el .zip.")
+
+    pending = archive_zip_pending[ctx.guild.id]
+    now = time.time()
+    for uid in [u for u, r in pending.items() if now - r["ts"] > ARCHIVE_ZIP_REQUEST_TTL]:
+        pending.pop(uid, None)
+
+    if member is None:
+        if not pending:
+            return await ctx.send("No hay pedidos de .zip pendientes.")
+        if len(pending) > 1:
+            lista = ", ".join(f"<@{u}>" for u in pending)
+            return await ctx.send(f"Hay varios pedidos pendientes: {lista}. Usa `{PREFIX}zippermiso @usuario`.")
+        uid = next(iter(pending))
+    else:
+        uid = member.id
+
+    req = pending.get(uid)
+    if req is None:
+        return await ctx.send("Esa persona no tiene un pedido de .zip pendiente.")
+    if ctx.guild.id in archive_zip_running:
+        return await ctx.send("Ya hay una exportación en curso. Vuelve a aprobarlo cuando termine.")
+    last = await get_archive_zip_last(ctx.guild.id)
+    if time.time() - last < ARCHIVE_ZIP_COOLDOWN:
+        pending.pop(uid, None)
+        ts = int(last + ARCHIVE_ZIP_COOLDOWN)
+        return await ctx.send(f"El .zip ya se exportó este mes. Vuelve a estar disponible <t:{ts}:R> (<t:{ts}:f>).")
+
+    pending.pop(uid, None)
+    user = ctx.guild.get_member(uid) or await bot.fetch_user(uid)
+    archive_zip_running.add(ctx.guild.id)
+    bot.loop.create_task(archive_zip_task(ctx.guild, user, req["channel"]))
+    await ctx.send(f"✅ Permiso dado a <@{uid}>. La exportación empezó y le llega por MD cuando termine.")
 
 
 @bot.command(name="markov")
